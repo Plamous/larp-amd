@@ -160,9 +160,14 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
-        // asked for already ([`drawn_before`]).
+        // asked for already ([`drawn_before`]), and so is a quad mask
+        // variant: the runs list a few hundred (`super::created::note_quad`),
+        // made while the title is held. Released there, each was made again
+        // at its first draw, drawn whole with its base pipeline until then
+        // ([`skips_quad_wait`]), which shows (dithered clouds flickering).
         let drawn = !self.computes() && drawn_before(&self.key);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let quad = self.base.is_some();
+        let warming = !self.computes() && !drawn && !quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -186,7 +191,7 @@ impl Pending {
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
+        let keep = made.is_none() || compute || drawn || quad || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -582,6 +587,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         raise_maker(p);
+        if skips_quad_wait(p.base.is_some(), p.lasting(), quad_variant_waits()) {
+            // The draw has its base pipeline meanwhile
+            // (`draw::State::quad_pipeline`); the workers make the variant.
+            return p.made.get()?.as_ref();
+        }
         if !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -596,6 +606,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether [`ready`] leaves a pipeline not made yet to the workers without
+/// waiting for it: a quad mask variant ([`Pending::quad_of`]) that is not
+/// lasting, unless `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]). Its
+/// draw has the base pipeline meanwhile (`draw::State::quad_pipeline`) and
+/// covers the pixels the mask would leave out, for the frames until the
+/// variant is made. A lasting one (its pixel program bakes into a target
+/// kept across frames) keeps the wait: drawn whole there, the pixels the
+/// mask leaves out would stay.
+fn skips_quad_wait(is_quad_variant: bool, lasting: bool, quad_variant_waits: bool) -> bool {
+    is_quad_variant && !lasting && !quad_variant_waits
+}
+
+/// `LARP_QUAD_VARIANT_WAIT=1`: a draw waits for its quad mask variant
+/// being made, as before (larp #1640). Off by default: that wait held the
+/// title's frame as any other pipeline's does ([`waits_for_all`]), a
+/// graphics compile of up to 2.7 s in one run at sea.
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1925,6 +1962,20 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn quad_mask_variants_are_not_waited_for_by_default() {
+        // A variant that is not lasting is left to the workers.
+        assert!(skips_quad_wait(true, false, false));
+        // A lasting one (a bake target) keeps the wait.
+        assert!(!skips_quad_wait(true, true, false));
+        // LARP_QUAD_VARIANT_WAIT=1 keeps the earlier wait.
+        assert!(!skips_quad_wait(true, false, true));
+        assert!(!skips_quad_wait(true, true, true));
+        // Other pipelines are unchanged by it.
+        assert!(!skips_quad_wait(false, false, false));
+        assert!(!skips_quad_wait(false, true, false));
     }
 
     #[test]
