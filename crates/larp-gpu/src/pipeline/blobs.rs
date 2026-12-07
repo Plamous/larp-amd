@@ -679,6 +679,15 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Has the writer append to the list now, without [`save_soon`]'s 20 s
+/// spacing (ReVictory): when a batch of the title's creations is made, the
+/// menu's and the world's (`super::make`), so that a run cut short after
+/// it (a crash) does not leave the next start without it. With nothing
+/// new to list, the save writes nothing (`super::created::save`).
+pub(crate) fn save_now() {
+    send(Job::Created);
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {

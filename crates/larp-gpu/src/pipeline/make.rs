@@ -168,8 +168,10 @@ impl Pending {
         let drawn = !self.computes() && drawn_before(&self.key);
         let quad = self.base.is_some();
         let warming = !self.computes() && !drawn && !quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let began = Instant::now();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
+            super::host::WARM_TIMES[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -1315,6 +1317,8 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // The world's batch is made: listed for the next start now.
+    super::blobs::save_now();
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -1395,6 +1399,8 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    // The menu's batch is made: listed for the next start now.
+                    super::blobs::save_now();
                     if drawn {
                         {
                             // Under the queue's lock, then every worker
@@ -1409,6 +1415,7 @@ fn progress() {
                             held_ms = held_ms(),
                             made_in_the_background = WAITING.load(Ordering::Relaxed),
                             background_workers = background_workers(),
+                            worker_time = %super::host::warm_times(),
                             "pipelines: those drawn and dispatched before are made, the title gets its input \
                              (LARP_PIPELINE_HOLD=drawn)"
                         );
@@ -1416,6 +1423,7 @@ fn progress() {
                         tracing::info!(
                             made,
                             held_ms = held_ms(),
+                            worker_time = %super::host::warm_times(),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
