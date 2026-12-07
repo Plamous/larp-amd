@@ -413,11 +413,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         // the file (whole, then renamed over it), and this session's lines
         // behind it; later writes append.
         let written = if disk.drawn_rewritten {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(DRAWN_FILE))
-                .and_then(|mut f| f.write_all(fresh_lines.as_bytes()))
+            append_drawn(&dir.join(DRAWN_FILE), &fresh_lines)
         } else {
             let mut text = lines(&mut kept.iter().map(|(key, session)| (key.as_str(), *session)));
             text.push_str(&fresh_lines);
@@ -442,6 +438,26 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     Some(Ok((count, disk.keys.len())))
+}
+
+/// Appends `lines` to the drawn list at `path`, on a line of their own: a
+/// write of this run cut short (put back and tried again, [`save`]) leaves
+/// a line without its end, and the next key would be joined to it and lost
+/// (larp #1313). The cut line stays one torn key, which [`drawn_list`]
+/// leaves out.
+fn append_drawn(path: &Path, lines: &str) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::Start(len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(lines.as_bytes())
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
@@ -522,9 +538,20 @@ fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
 /// the highest in the text), the entries drawn in the last `age` sessions,
 /// and of those the `cap` most recently drawn (of one session, the later
 /// lines). A line without a number (of the first builds) counts as this
-/// session's; a line a kill cut short is a key no pipeline has, kept until
-/// it ages.
+/// session's. A last line a write cut short inside its key (no line end, a
+/// short run of hex digits) is left out; a line cut short after its key
+/// keeps the key.
 fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
+    // A last line without its end is a write cut short: a key there shorter
+    // than `make::key_of`'s 32 hex digits is a torn one, no pipeline's, and
+    // is left out (larp #1313).
+    let text = if text.ends_with('\n') {
+        text
+    } else {
+        let start = text.rfind('\n').map_or(0, |at| at + 1);
+        let key = text[start..].split_whitespace().next().unwrap_or("");
+        if key.len() < 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) { &text[..start] } else { text }
+    };
     let lines: Vec<(&str, Option<u32>)> = text
         .lines()
         .filter_map(|line| {
@@ -722,6 +749,39 @@ mod tests {
         assert_eq!(get("ddd"), Some(1));
         assert_eq!(get("eee"), Some(4));
         assert_eq!(drawn_list("", DRAWN_CAP, DRAWN_AGE), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn drawn_list_leaves_out_a_key_torn_at_the_end() {
+        const KEY: &str = "0123456789abcdef0123456789abcdef";
+        // Cut inside the last key: that key is left out, the others stay.
+        let (kept, session) = drawn_list(&format!("{KEY} 3\n0123ab"), DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 4);
+        assert_eq!(keys(&kept), [KEY]);
+        // Cut after the key (its number or line end lost): the key stays.
+        let other = "fedcba9876543210fedcba9876543210";
+        let (kept, _) = drawn_list(&format!("{KEY} 3\n{other} 3"), DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(kept.len(), 2);
+        let (kept, _) = drawn_list(&format!("{KEY} 3\n{other}"), DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(kept.len(), 2);
+        // Nothing but a torn key.
+        assert_eq!(drawn_list("01ab", DRAWN_CAP, DRAWN_AGE), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn an_append_after_a_line_cut_short_starts_a_line_of_its_own() {
+        let path = std::env::temp_dir().join(format!("larp-drawn-append-test-{}.txt", std::process::id()));
+        std::fs::write(&path, "aaa 1\n01ab").unwrap();
+        append_drawn(&path, "ccc 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaa 1\n01ab\nccc 2\n");
+        // A whole file is appended to as it is.
+        append_drawn(&path, "ddd 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaa 1\n01ab\nccc 2\nddd 2\n");
+        std::fs::remove_file(&path).unwrap();
+        // A new file starts with the lines.
+        append_drawn(&path, "eee 3\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "eee 3\n");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
