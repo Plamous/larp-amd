@@ -15,8 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   issues off.
 
 ### Added
-- CI (GitHub Actions, Windows): build, clippy and the workspace tests on every push to `main` and
-  every pull request.
+- CI (GitHub Actions, Windows): build, clippy and the workspace tests on every push to `main` or
+  a `hotfix/**` branch and on every pull request.
 - A feature request form (blank issues are off).
 
 ## [2026.12.06-amd-4.5.1] – 2026-12-06
